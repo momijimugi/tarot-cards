@@ -41,6 +41,8 @@
       content: none;
     }
     .left-panel {
+      max-height: calc(100vh - 36px);
+      overflow-y: auto;
       width: 360px;
       padding: 18px;
       border-radius: 18px;
@@ -828,7 +830,7 @@
         <div class="title-main">Tarot Atelier</div>
         <div class="title-sub">Card Picker</div>
       </div>
-      <span class="title-pill">v1.1</span>
+      <span class="title-pill">v1.2</span>
     </div>
 
     <!-- ▼スマホ用：下から出るメニューの“取っ手” -->
@@ -2567,6 +2569,8 @@ copyButton.addEventListener("click", async function() {
         resultEl.textContent = "";
       }
 
+      if (resultEl.scrollIntoView) { resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
+
       // リセットボタンの状態をリセット
       buttonEl.disabled = false;
       buttonEl.classList.remove("disabled");
@@ -2682,6 +2686,7 @@ copyButton.addEventListener("click", async function() {
         var buttonEl = document.getElementById("spreadReadButton");
         resultEl.style.display = "block";
         resultEl.innerHTML = "<p style='color: var(--muted); font-size: 13px;'>カードを選んでから押してね</p>";
+        if (resultEl.scrollIntoView) { resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
         buttonEl.textContent = "組み合わせを解釈する";
         buttonEl.disabled = false;
         buttonEl.classList.remove("disabled");
@@ -2706,6 +2711,7 @@ copyButton.addEventListener("click", async function() {
             var resultEl = document.getElementById("spreadResult");
             resultEl.style.display = "block";
             resultEl.textContent = apiText;
+            if (resultEl.scrollIntoView) { resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
             buttonEl.disabled = false;
             buttonEl.classList.remove("disabled");
             buttonEl.textContent = "組み合わせを解釈する";
