@@ -828,7 +828,7 @@
         <div class="title-main">Tarot Atelier</div>
         <div class="title-sub">Card Picker</div>
       </div>
-      <span class="title-pill">v1</span>
+      <span class="title-pill">v1.1</span>
     </div>
 
     <!-- ▼スマホ用：下から出るメニューの“取っ手” -->
@@ -863,6 +863,11 @@
           <span class="switch-slider"></span>
         </label>
       </div>
+      <div class="settings-row">
+        <span>Gemini APIキー</span>
+        <input type="password" id="geminiApiKeyInput" style="width: 100%; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--stroke); background: var(--glass); color: var(--text); font-size: 12px; outline: none; box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);" placeholder="APIキーを入力" />
+        <div style="font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.4;">キーはこのブラウザ内（localStorage `tarot_gemini_api_key`）にだけ保存され、GoogleのAPI以外へは送信されません。無料枠で使えます。取得先: <a href="https://aistudio.google.com/apikey" target="_blank" style="color: var(--accent); text-decoration: underline;">https://aistudio.google.com/apikey</a></div>
+      </div>
     </div>
 
     <div class="instructions">
@@ -882,6 +887,22 @@
       <textarea id="cardsOutput" rows="12"
   placeholder="・愚者（正位置）
 ・ワンドのエース（逆位置）"></textarea>
+    </div>
+
+    <div id="spreadSelector" style="margin-top: 12px;">
+      <label style="font-size: 13px; font-weight: 700; color: var(--text); letter-spacing: 0.01em;">スプレッド</label>
+      <select id="spreadSelect">
+        <option value="free">自由（選択した順番）</option>
+        <option value="ppf">3枚：過去・現在・未来</option>
+        <option value="sca">3枚：状況・課題・アドバイス</option>
+        <option value="one">1枚：今日のメッセージ</option>
+      </select>
+    </div>
+
+    <button id="spreadReadButton" style="width: 100%; padding: 8px 12px; font-size: 12px; margin-top: 8px;">組み合わせを解釈する</button>
+
+    <div id="spreadResult" style="margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--glass); border: 1px solid var(--stroke); display: none; white-space: pre-wrap; color: var(--text); font-size: 13px; line-height: 1.6;">
+      <p style="color: var(--muted); font-size: 11px; margin-bottom: 8px;">選択されたカードに応じて解釈が表示されます。</p>
     </div>
 
     <div class="small">
@@ -2382,15 +2403,336 @@ copyButton.addEventListener("click", async function() {
       }, { passive: false });
     })();
 
-    // ページロード時に初期化
-    window.addEventListener("load", function() {
-      preloadDeckImages();
-      loadDetailedMeanings();
-      loadAdvice();
-      rebuildBoard();
-      settingsCard.classList.add("hidden");
-      settingsToggleButton.textContent = "設定";
+    // === スプレッド解釈関連 ===
+
+    // Gemini APIキーの localStorage 読み込み / 保存
+    function loadGeminiApiKey() {
+      try {
+        return localStorage.getItem("tarot_gemini_api_key") || "";
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function saveGeminiApiKey(key) {
+      try {
+        localStorage.setItem("tarot_gemini_api_key", key);
+      } catch (_) {}
+    }
+
+    // 設定からキーを読み込んで入力欄にセット
+    (function() {
+      var key = loadGeminiApiKey();
+      if (key) {
+        document.getElementById("geminiApiKeyInput").value = key;
+      }
+    })();
+
+    document.getElementById("geminiApiKeyInput").addEventListener("change", function() {
+      saveGeminiApiKey(this.value);
     });
-  </script>
+
+    // スプレッド位置ラベルを決定
+    function getSpreadPositionLabel(spreadId, selectionOrder, totalCards) {
+      var labels = ["過去", "現在", "未来"];
+      if (spreadId === "free") {
+        // 選択順に応じてラベル。カード数より多い位置は「補足」
+        if (selectionOrder >= 1 && selectionOrder <= totalCards) {
+          return "選択順 " + selectionOrder;
+        }
+        return "補足";
+      }
+      if (spreadId === "ppf") {
+        if (selectionOrder === 1) return "過去";
+        if (selectionOrder === 2) return "現在";
+        if (selectionOrder === 3) return "未来";
+        return "補足";
+      }
+      if (spreadId === "sca") {
+        if (selectionOrder === 1) return "状況";
+        if (selectionOrder === 2) return "課題";
+        if (selectionOrder === 3) return "アドバイス";
+        return "補足";
+      }
+      if (spreadId === "one") {
+        return "今日のメッセージ";
+      }
+      return "位置 " + selectionOrder;
+    }
+
+    // キーワード抽出（既存の extractKeywords を利用）
+    function extractKeywordsFromMeaning(meaningText) {
+      if (!meaningText) return [];
+      return meaningText.split(/[・、,，／/]/).map(function(part) {
+        return part.trim();
+      }).filter(function(part) {
+        return part.length > 0;
+      });
+    }
+
+    // Gemini API 呼び出し
+    function callGeminiApi(cards, spreadName, apiKey, spreadId, onSuccess, onFailure) {
+      var promptParts = [];
+
+      // スプレッド名
+      promptParts.push("【スプレッド】" + spreadName);
+
+      // カードの詳細
+      cards.forEach(function(card, idx) {
+        var posLabel = getSpreadPositionLabel(spreadId, card.selectionOrder, cards.length);
+        var name = card.name;
+        var isReversed = card.isReversed ? "逆位置" : "正位置";
+        var meaning = getMeaningText(card) || "";
+        var keywords = extractKeywordsFromMeaning(meaning);
+        var positionLabel = getSpreadPositionLabel(spreadId, card.selectionOrder, cards.length);
+
+        // キーワードをコンマ区切りで抽出
+        var keywordList = keywords.slice(0, 5).join(", ");
+
+        promptParts.push(
+          (idx + 1) + "枚目：" + posLabel + " " + name + "(" + isReversed + ")"
+        );
+        if (keywordList) {
+          promptParts.push("キーワード：" + keywordList);
+        }
+        promptParts.push("意味：" + meaning);
+      });
+
+      // OUTPUT TUNING ルール
+      promptParts.push("");
+      promptParts.push("---");
+      promptParts.push("以下のルールに従って、直接的・断定的な表現は避け、優しく柔らかな日本語で伝えてください。");
+      promptParts.push("- 「〜でしょう」「〜かもしれません」「〜の流れがありそうです」など、余白のある言い方を使ってください。");
+      promptParts.push("- 怖がらせる表現、悪い予言、健康・金銭・生死についての断定はしないでください。");
+      promptParts.push("- カード同士のつながり（共通するテーマ、エレメントやスートの偏り、正位置/逆位置のバランス）に触れてください。");
+      promptParts.push("- 構成: ①全体の流れ ②カード同士のつながり ③優しいアドバイス。見出し付き、全体で400〜600字程度。");
+      promptParts.push("---");
+
+      var prompt = promptParts.join("\n");
+
+      var xhr = new XMLHttpRequest();
+      var url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=" + encodeURIComponent(apiKey);
+      xhr.open("POST", url, true);
+      xhr.setRequestHeader("Content-Type", "application/json");
+
+      var jsonPayload = JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.8, maxOutputTokens: 1200 }
+      });
+
+      xhr.onload = function() {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            var respData = JSON.parse(xhr.responseText);
+            // レスポンスからテキスト抽出
+            var text = "";
+            if (respData.candidates && respData.candidates[0] && respData.candidates[0].content && respData.candidates[0].content.parts) {
+              text = respData.candidates[0].content.parts.map(function(p) { return p.text; }).join("");
+            } else if (respData.text) {
+              text = respData.text;
+            }
+            if (onSuccess) onSuccess(text);
+          } catch (e) {
+            if (onFailure) onFailure();
+          }
+        } else {
+          if (onFailure) onFailure();
+        }
+      };
+
+      xhr.onerror = function() {
+        if (onFailure) onFailure();
+      };
+
+      xhr.send(jsonPayload);
+    }
+
+    // 解釈結果を表示
+    function displaySpreadResult(text, fallbackText, reason) {
+      var resultEl = document.getElementById("spreadResult");
+      var buttonEl = document.getElementById("spreadReadButton");
+
+      if (fallbackText !== undefined && fallbackText !== null) {
+        // フォールバックテキストがある場合（ローカル解釈）
+        resultEl.style.display = "block";
+        var noteText = reason === "no-api-key" ? "簡易解釈を表示しています（設定にGemini APIキーを入れるとAI解釈になります)" : "AI解釈に失敗したので簡易解釈を表示しています。";
+        resultEl.innerHTML = "<p style='color: var(--muted); font-size: 12px; margin-bottom: 8px;'>" + noteText + "</p>" + fallbackText;
+      } else if (text !== undefined && text !== null) {
+        // APIからの正常なテキスト
+        resultEl.style.display = "block";
+        resultEl.textContent = text;
+      } else {
+        // 未定の場合は非表示にしないが空白に
+        resultEl.style.display = "block";
+        resultEl.textContent = "";
+      }
+
+      // リセットボタンの状態をリセット
+      buttonEl.disabled = false;
+      buttonEl.classList.remove("disabled");
+      buttonEl.textContent = "組み合わせを解釈する";
+    }
+
+    // ローカルフォールバック解釈を構築
+    function buildLocalReadingText(cards, spreadId) {
+      var n = cards.length;
+      var lines = [];
+
+      // オープニング
+      lines.push("---");
+      lines.push("スプレッド：" + spreadId + " (" + n + "枚)");
+      lines.push("");
+
+      // 1枚ずつの解釈
+      cards.forEach(function(card) {
+        var pos = card.isReversed ? "逆位置" : "正位置";
+        var name = card.name;
+        var meaning = getMeaningText(card) || "";
+        var keywords = extractKeywordsFromMeaning(meaning);
+        var positionLabel = getSpreadPositionLabel(spreadId, card.selectionOrder, cards.length);
+        var keywordStr = keywords.join("・");
+        lines.push("・【" + positionLabel + "】" + name + "（" + pos + "）：" + keywordStr);
+      });
+
+      // 組み合わせノート
+      var majorCount = 0;
+      var suitCounts = { wands: 0, cups: 0, swords: 0, pentacles: 0 };
+      var reversedCount = 0;
+
+      cards.forEach(function(card) {
+        var meta = getCardMeta(card);
+        if (meta.arcana === "major") majorCount++;
+        if (meta.suitKey && suitCounts[meta.suitKey] !== undefined) suitCounts[meta.suitKey]++;
+        if (card.isReversed) reversedCount++;
+      });
+
+      var majorPct = Math.round((majorCount / n) * 100);
+      var reversedPct = Math.round((reversedCount / n) * 100);
+
+      // スート偏り
+      var suitBias = [];
+      for (var s in suitCounts) {
+        if (suitCounts[s] >= 2) {
+          suitBias.push(SUIT_THEMES[s] || s);
+        }
+      }
+
+      lines.push("---");
+      // 全体傾向
+      var overall = "";
+      if (majorCount > 0) {
+        overall += "大アルカナが" + majorCount + "枚含まれています。";
+      }
+      if (reversedCount > 0) {
+        overall += reversedCount + "枚が逆位置です。";
+      }
+      if (suitBias.length > 0) {
+        overall += suitBias.join("が目立つ ") + "傾向があります。";
+      }
+      if (overall === "") {
+        overall = "カードの組み合わせによって、様々なテーマが浮かび上がります。";
+      }
+      lines.push("【全体の流れ】");
+      lines.push(overall);
+
+      // 締めのアドバイス
+      lines.push("");
+      var advice = "";
+      if (reversedCount === n && n > 0) {
+        advice = "すべてが逆位置です。今は物事がうまくいかない流れの時かもしれません。焦らずに一歩下がり、状況を見直すタイミングかもしれません。";
+      } else if (reversedCount > n * 0.5) {
+        advice = "逆位置のカードが多めです。物事がなかなか前に進まないように感じるかもしれません。無理に前に進もうとせず、一度立ち止まって内側の状態を整えるのが良さそうです。";
+      } else {
+        advice = "バランスの良い配置です。前向きに取り組むと自然と前に進みやすい流れです。";
+      }
+      lines.push("【アドバイス】");
+      lines.push(advice);
+      lines.push("---");
+
+      return lines.join("\n");
+    }
+
+    // スプレッド読み込みのメイン処理
+    function performSpreadReading() {
+      // 現在のスプレッド選択
+      var spreadSelectEl = document.getElementById("spreadSelect");
+      var spreadId = spreadSelectEl.value;
+
+      // スプレッド名の表示用マップ
+      var spreadNames = {
+        "free": "自由（選択した順番）",
+        "ppf": "3枚：過去・現在・未来",
+        "sca": "3枚：状況・課題・アドバイス",
+        "one": "1枚：今日のメッセージ"
+      };
+      var spreadName = spreadNames[spreadId] || spreadId;
+
+      // 選択されたカード（faceUp && selected && !inGraveyard, sorted by selectionOrder）
+      var selectedCards = drawnCards
+        .filter(function(c) {
+          return c.faceUp && c.selected && !c.inGraveyard;
+        })
+        .sort(function(a, b) {
+          return (a.selectionOrder || 0) - (b.selectionOrder || 0);
+        });
+
+      // 0枚の場合： gentle なヒント
+      if (selectedCards.length === 0) {
+        var resultEl = document.getElementById("spreadResult");
+        var buttonEl = document.getElementById("spreadReadButton");
+        resultEl.style.display = "block";
+        resultEl.innerHTML = "<p style='color: var(--muted); font-size: 13px;'>カードを選んでから押してね</p>";
+        buttonEl.textContent = "組み合わせを解釈する";
+        buttonEl.disabled = false;
+        buttonEl.classList.remove("disabled");
+        return;
+      }
+
+      // Gemini APIキーの有無をチェック
+      var apiKeyInput = document.getElementById("geminiApiKeyInput");
+      var apiKey = apiKeyInput.value.trim();
+
+      // ボタンを無効化・待機表示
+      var buttonEl = document.getElementById("spreadReadButton");
+      buttonEl.disabled = true;
+      buttonEl.classList.add("disabled");
+      buttonEl.textContent = "解釈を考えています…";
+
+      if (apiKey) {
+        // APIキーがある場合は Gemini API を呼び出し
+        callGeminiApi(selectedCards, spreadName, apiKey, spreadId,
+          // onSuccess
+          function(apiText) {
+            var resultEl = document.getElementById("spreadResult");
+            resultEl.style.display = "block";
+            resultEl.textContent = apiText;
+            buttonEl.disabled = false;
+            buttonEl.classList.remove("disabled");
+            buttonEl.textContent = "組み合わせを解釈する";
+          },
+          // onFailure
+          function() {
+            // ローカルフォールバック
+            var localText = buildLocalReadingText(selectedCards, spreadId);
+            displaySpreadResult(null, localText, "failure");
+          }
+        );
+      } else {
+        // ローカルフォールバック
+        var localText = buildLocalReadingText(selectedCards, spreadId);
+        displaySpreadResult(null, localText, "no-api-key");
+      }
+    }
+
+    // スプレッド読み取りボタンのイベントリスン
+    document.getElementById("spreadReadButton").addEventListener("click", performSpreadReading);
+
+    // 初期化時に結果エリアを非表示にしておく
+    document.getElementById("spreadResult").style.display = "none";
+
+    // === 既存の updateCardsOutput と調整：スプレッド選択変更時のリフロー ===
+      window.addEventListener("load", function() { preloadDeckImages(); loadDetailedMeanings(); loadAdvice(); rebuildBoard(); settingsCard.classList.add("hidden"); settingsToggleButton.textContent = "設定"; });
+
+</script>
 </body>
 </html>
